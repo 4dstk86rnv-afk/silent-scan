@@ -18,7 +18,7 @@ button:disabled{opacity:.4}
 #view{position:relative;flex:1;min-height:0}
 video{width:100%;height:100%;object-fit:contain;display:block}
 #frame{position:absolute;inset:0;border:8px solid #777;pointer-events:none}
-#frame.hold{border-color:#e0b000}#frame.done{border-color:#2fd072}
+#frame.bad{border-color:#ff5a4f}#frame.hold{border-color:#e0b000}#frame.done{border-color:#2fd072}
 #msg{position:absolute;left:0;right:0;bottom:16px;text-align:center;pointer-events:none}
 #msg span{background:#000c;padding:8px 16px;border-radius:12px;font-weight:600}
 #count{position:absolute;top:16px;right:20px;background:#000c;border-radius:12px;padding:2px 14px;font-size:30px;font-weight:700}
@@ -28,7 +28,13 @@ video{width:100%;height:100%;object-fit:contain;display:block}
 #grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
 #grid div{position:relative}
 #grid img{width:100%;aspect-ratio:3/4;object-fit:contain;background:#222;display:block;border-radius:6px}
-#grid button{width:100%;min-height:44px;margin-top:4px;font-size:14px;padding:0}
+#grid img{cursor:zoom-in}#grid p{margin:2px 0 0;text-align:center;font-size:14px}
+#grid .bad img{outline:3px solid #ff5a4f}#grid .bad p{color:#ff8a80;font-weight:600}
+#zoom{position:fixed;inset:0;background:#111;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#pane{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch}
+#pane img{display:block;width:100%;height:100%;object-fit:contain}
+#pane.big img{width:300%;height:auto;max-width:none}
+#zt{text-align:center;margin:6px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -55,6 +61,11 @@ video{width:100%;height:100%;object-fit:contain;display:block}
   <div id="grid"></div>
   <div class="bar"><button id="clear" class="danger">すべて削除</button></div>
 </section>
+<section id="zoom" hidden>
+  <p id="zt"></p><div id="pane"><img id="zi" alt="ページの拡大表示"></div>
+  <div class="bar"><button id="zp">前へ</button><button id="zn">次へ</button><button id="zc">閉じる</button></div>
+  <div class="bar"><button id="zr" class="main">撮り直す</button><button id="zd" class="danger">削除</button></div>
+</section>
 <script>
 {
 const $ = id => document.getElementById(id), v = $('v');
@@ -63,7 +74,7 @@ const $ = id => document.getElementById(id), v = $('v');
 const MODES = { hand: { still: 3, turn: 5, wait: 600 }, fixed: { still: 1.5, turn: 4, wait: 400 } };
 const recent = [];
 const TICK = 100;
-const VER = 'v3';
+const VER = 'v4';
 let cost = 0, restarting = false, auto = false, busy = false, prev = null, last = null, stillSince = 0, calmSince = 0, timer = 0, turning = 0, turned = true, pages = [], wake = null, outURL = null;
 
 /* ---------- 保存（この端末のブラウザの中だけ） ---------- */
@@ -149,14 +160,41 @@ function sharpness(c) {
   return s;
 }
 
+// ぼけ具合: 文字の輪郭の急さを4方向で調べ、最も鈍い方向の値を返す。文字が無ければ null
+const BLUR = .2;
+function crispness(c) {
+  const k = Math.min(1, 1080 / c.width), W = Math.min(800, c.width * k | 0), H = Math.min(800, c.height * k | 0);
+  const t = document.createElement('canvas'); t.width = W; t.height = H;
+  const x = t.getContext('2d', { willReadFrequently: true });
+  x.drawImage(c, (c.width - W / k) / 2, (c.height - H / k) / 2, W / k, H / k, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data, r = new Float32Array(W * H), g = new Float32Array(W * H);
+  for (let i = 0; i < r.length; i++) r[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11;
+  for (let y = 1; y < H - 1; y++) for (let i = y * W + 1; i < y * W + W - 1; i++)   // ノイズを抑える
+    g[i] = (4 * r[i] + 2 * (r[i - 1] + r[i + 1] + r[i - W] + r[i + W]) + r[i - W - 1] + r[i - W + 1] + r[i + W - 1] + r[i + W + 1]) / 16;
+  let worst = null;
+  for (const o of [1, W, W + 1, W - 1]) {
+    let near = 0, far = 0, n = 0;
+    for (let y = 8; y < H - 8; y++) for (let i = y * W + 8; i < y * W + W - 8; i++) {
+      const f = Math.abs(g[i] - g[i - 5 * o]);
+      if (f > 25) { far += f; near += Math.abs(g[i] - g[i - o]); n++; }
+    }
+    if (n > W * H * .005) worst = Math.min(worst ?? 9, near / far);
+  }
+  return worst;
+}
+
 /* ---------- 撮影（動画の1コマを保存するだけなので、音は出ない） ---------- */
 const limit = (p, ms) => Promise.race([p, new Promise((_, ng) => setTimeout(() => ng(new Error('時間切れ')), ms))]);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const say = (t, cls = '') => { $('m').textContent = t; $('frame').className = cls; };
 const shots = [0, 1].map(() => document.createElement('canvas'));
-async function capture() {
+const RETRY = 2;                                 // ぼけたとき自動で撮り直す回数
+let redo = null, tries = 0, spare = null;        // redo: 差し替えるページ, spare: 撮り直し中の一番ましな1枚
+const toJPEG = c => limit(new Promise(r => c.toBlob(r, 'image/jpeg', .85)), 8000);
+async function capture(byHand) {
   if (busy || !v.videoWidth) return;
   busy = true; say('撮影中…', 'hold');
+  let back = null;
   try {
     let best = -1, keep = shots[0], work = shots[1];
     for (let i = 0; i < 3; i++) {               // 3コマのうち最も鮮明なものを使う
@@ -166,19 +204,42 @@ async function capture() {
       if (s > best) { best = s; [keep, work] = [work, keep]; }
       await sleep(70);
     }
-    const blob = await limit(new Promise(r => keep.toBlob(r, 'image/jpeg', .85)), 8000);
+    const crisp = crispness(keep), blob = await toJPEG(keep);
     if (!blob) throw new Error('画像を作れませんでした');
-    const buf = await blob.arrayBuffer();
-    const p = { id: Date.now() + Math.random(), w: keep.width, h: keep.height, buf };
-    pages.push({ id: p.id, w: p.w, h: p.h, blob: new Blob([buf], { type: 'image/jpeg' }) });
+    let shot = { w: keep.width, h: keep.height, crisp, blob };
+    if (!spare || (crisp ?? 1) >= (spare.crisp ?? 1)) spare = shot;
+    if (crisp !== null && crisp < BLUR && tries < RETRY && byHand !== true && auto) {
+      tries++; say('ぼけたので撮り直します　そのまま…', 'bad');
+      await sleep(500); calmSince = stillSince = performance.now(); return;
+    }
+    shot = spare; spare = null; tries = 0;
+    const bad = shot.crisp !== null && shot.crisp < BLUR, buf = await shot.blob.arrayBuffer();
+    const target = redo; redo = null;
+    const p = { id: target ? target.id : Date.now() + Math.random(), w: shot.w, h: shot.h, bad, buf };
+    const page = { id: p.id, w: p.w, h: p.h, bad, blob: new Blob([buf], { type: 'image/jpeg' }) };
+    const at = target ? pages.indexOf(target) : -1;
+    if (at >= 0) pages[at] = page; else pages.push(page);
     last = thumb(); turned = false; turning = 0;
     $('count').textContent = pages.length;
     let saved = true;
     try { await limit(tx(s => s.put(p)), 3000); } catch { saved = false; }
-    say(saved ? `${pages.length}枚目 完了　次のページへ` : '撮影しましたが端末に保存できません。早めにPDF化してください', 'done');
+    if (!saved) say('撮影しましたが端末に保存できません。早めにPDF化してください', 'bad');
+    else if (bad) say(`${pages.length}枚目 ぼけています　一覧から撮り直せます`, 'bad');
+    else say(`${pages.length}枚目 完了　次のページへ`, 'done');
+    if (at >= 0) back = at;
   } catch (e) { say('撮影できませんでした: ' + e.message); turned = true; calmSince = stillSince = performance.now(); }
   finally { busy = false; }
+  if (back !== null) { endRedo(); openList(); openZoom(back); }
 }
+
+// 撮り直す前にページがめくられたら、ぼけた1枚でも残して抜けを防ぐ
+async function keepSpare() {
+  const q = spare; spare = null; tries = 0; turning = 0;
+  const id = Date.now() + Math.random(), page = { id, w: q.w, h: q.h, bad: true, blob: q.blob };
+  pages.push(page); $('count').textContent = pages.length;
+  try { await limit(tx2({ ...page, blob: undefined, buf: await q.blob.arrayBuffer() }), 3000); } catch {}
+}
+const tx2 = p => tx(s => s.put(p));
 
 function tick() {
   if (!v.videoWidth || busy || $('cam').hidden || v.paused) return;
@@ -198,6 +259,7 @@ function tick() {
     else if (d < M.still) turning = 0;
     return;
   }
+  if (spare) { if (d > 7) { if (++turning >= 2) { keepSpare(); calmSince = stillSince = t; } } else if (d < M.still) turning = 0; }
   const waited = (t - calmSince) / 1000;         // めくり始めてからの秒数
   if (d > M.still + Math.max(0, waited - 1) * 3) { stillSince = t; say('動いています…'); return; }
   if (t - stillSince < M.wait) { say('そのまま…', 'hold'); return; }
@@ -220,16 +282,18 @@ async function startCamera() {
   try { wake = await navigator.wakeLock?.request('screen'); } catch {}
 }
 function setAuto(on) {
+  if (spare) keepSpare();
   auto = on; $('go').textContent = on ? '一時停止' : '自動撮影を始める';
   if (on) { turned = true; turning = 0; last = null; recent.length = 0; timer = calmSince = stillSince = performance.now(); say('ページに向けてください'); } else say('停止中　緑のボタンで再開');
 }
 $('go').onclick = async () => {
+  if (redo) { const i = pages.indexOf(redo); redo = null; endRedo(); openList(); if (i >= 0) openZoom(i); return; }
   if (v.srcObject) return setAuto(!auto);
   if (!navigator.mediaDevices?.getUserMedia) return say('https:// のアドレスで開いてください');
   try { await startCamera(); setAuto(true); }
   catch (e) { say(e.name === 'NotAllowedError' ? 'カメラの使用を許可してください' : 'カメラを開けません: ' + e.message); }
 };
-$('shot').onclick = capture;
+$('shot').onclick = () => capture(true);
 $('mode').onchange = () => { if (auto) setAuto(true); };
 document.addEventListener('visibilitychange', async () => {   // 画面ロックなどから戻ったとき
   if (document.hidden || !v.srcObject) return;
@@ -251,16 +315,48 @@ function render() {
   urls.forEach(URL.revokeObjectURL); urls = [];
   $('out').hidden = true; $('make').disabled = $('clear').disabled = !pages.length;
   $('count').textContent = pages.length;
-  $('info').textContent = pages.length ? `${pages.length}枚。画像はこの端末の中だけにあります。` : 'まだ撮影していません。';
+  const bads = pages.filter(p => p.bad).length;
+  $('info').textContent = pages.length ? `${pages.length}枚。${bads ? `赤枠の${bads}枚はぼけている可能性があります。` : ''}押すと拡大・撮り直し・削除ができます。` : 'まだ撮影していません。';
   $('grid').replaceChildren(...pages.map((p, i) => {
-    const box = document.createElement('div'), im = new Image(), b = document.createElement('button');
-    im.loading = 'lazy'; im.src = URL.createObjectURL(p.blob); urls.push(im.src); im.alt = `${i + 1}枚目`;
-    b.textContent = `${i + 1}　削除`;
-    b.onclick = async () => { pages = pages.filter(q => q !== p); try { await tx(s => s.delete(p.id)); } catch {} render(); };
+    const box = document.createElement('div'), im = new Image(), b = document.createElement('p');
+    im.loading = 'lazy'; im.src = URL.createObjectURL(p.blob); urls.push(im.src); im.alt = `${i + 1}枚目を拡大`;
+    box.className = p.bad ? 'bad' : ''; b.textContent = `${i + 1}${p.bad ? '　ぼけ？' : ''}`;
+    box.onclick = () => openZoom(i);
     box.append(im, b); return box;
   }));
 }
-$('open').onclick = () => { if (auto) setAuto(false); render(); $('list').hidden = false; $('cam').hidden = true; };
+function openList() { if (auto) setAuto(false); render(); $('list').hidden = false; $('cam').hidden = true; }
+$('open').onclick = () => { if (redo) { redo = null; endRedo(); } openList(); };
+let cur = 0, zurl = null;
+function openZoom(i) {
+  cur = i; const p = pages[i];
+  if (zurl) URL.revokeObjectURL(zurl);
+  $('zi').src = zurl = URL.createObjectURL(p.blob);
+  $('zt').textContent = `${i + 1} / ${pages.length}枚目${p.bad ? '　ぼけている可能性' : ''}　画像を押すと拡大`;
+  $('pane').className = ''; $('zp').disabled = !i; $('zn').disabled = i === pages.length - 1; $('zoom').hidden = false;
+}
+$('zi').onclick = e => {                          // 押した場所を中心に拡大
+  const P = $('pane'), q = P.getBoundingClientRect(), im = $('zi'), big = P.classList.toggle('big');
+  if (!big) return;
+  const k = Math.min(q.width / im.naturalWidth, q.height / im.naturalHeight), w = im.naturalWidth * k, h = im.naturalHeight * k;
+  const fx = (e.clientX - q.left - (q.width - w) / 2) / w, fy = (e.clientY - q.top - (q.height - h) / 2) / h;
+  P.scrollLeft = fx * P.scrollWidth - q.width / 2; P.scrollTop = fy * P.scrollHeight - q.height / 2;
+};
+$('zp').onclick = () => openZoom(cur - 1); $('zn').onclick = () => openZoom(cur + 1);
+$('zc').onclick = () => { $('zoom').hidden = true; };
+$('zd').onclick = async () => {
+  const p = pages[cur]; if (!confirm(`${cur + 1}枚目を削除しますか？`)) return;
+  pages.splice(cur, 1); try { await tx(s => s.delete(p.id)); } catch {}
+  render(); pages.length ? openZoom(Math.min(cur, pages.length - 1)) : $('zoom').hidden = true;
+};
+function endRedo() { $('shot').textContent = '手動で撮る'; $('shot').className = ''; $('go').className = 'main'; $('go').textContent = v.srcObject ? '自動撮影を始める' : 'カメラを使う'; $('mode').disabled = false; }
+$('zr').onclick = async () => {                   // 同じ位置のまま撮り直す
+  redo = pages[cur]; auto = false; const n = cur + 1;
+  $('zoom').hidden = $('list').hidden = true; $('cam').hidden = false;
+  $('shot').textContent = `${n}枚目を撮る`; $('shot').className = 'main'; $('go').className = ''; $('go').textContent = 'やめる'; $('mode').disabled = true;
+  try { if (v.srcObject) await v.play(); else await startCamera(); say(`${n}枚目に向けて「${n}枚目を撮る」`); }
+  catch (e) { say('カメラを開けません: ' + e.message); }
+};
 $('back').onclick = () => { $('list').hidden = true; $('cam').hidden = false; prev = null; v.srcObject && v.play(); };
 $('clear').onclick = async () => {
   if (!confirm(`${pages.length}枚をすべて削除します。元に戻せません。`)) return;
@@ -304,7 +400,7 @@ $('make').onclick = () => {
   db = await openDB();
   try {
     const old = await tx(s => s.getAll());
-    pages = [...old.map(p => ({ id: p.id, w: p.w, h: p.h, blob: new Blob([p.buf], { type: 'image/jpeg' }) })), ...pages].sort((a, b) => a.id - b.id);
+    pages = [...old.map(p => ({ id: p.id, w: p.w, h: p.h, bad: p.bad, blob: new Blob([p.buf], { type: 'image/jpeg' }) })), ...pages].sort((a, b) => a.id - b.id);
     $('count').textContent = pages.length;
   } catch {}
 })();
