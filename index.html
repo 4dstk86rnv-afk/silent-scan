@@ -40,7 +40,7 @@ video{width:100%;height:100%;object-fit:contain;display:block}
     <div id="msg"><span id="m">「カメラを使う」を押してください</span></div>
   </div>
   <div class="bar">
-    <select id="mode" aria-label="スマホの持ち方"><option value="hand">手で持つ</option><option value="fixed">スタンドに固定</option></select>
+    <select id="mode" aria-label="スマホの持ち方"><option value="hand">手で持つ</option><option value="fixed">スタンドに固定</option><option value="t4">4秒ごとに撮る</option><option value="t7">7秒ごとに撮る</option></select>
     <button id="shot" disabled>手動で撮る</button>
   </div>
   <div class="bar">
@@ -58,10 +58,10 @@ video{width:100%;height:100%;object-fit:contain;display:block}
 <script>
 {
 const $ = id => document.getElementById(id), v = $('v');
-// 判定値: still=静止とみなす変化量, turn=ページめくりとみなす変化量, wait=静止を待つ時間(ms)
-const MODES = { hand: { still: 4, turn: 9, wait: 700 }, fixed: { still: 2, turn: 6, wait: 500 } };
+// 揺れは画像をずらして打ち消してから測る。still=静止, turn=ページめくり, wait=静止を待つ時間(ms), max=揺れ続けても撮るまでの時間(ms)
+const MODES = { hand: { still: 3, turn: 5, wait: 600, max: 2000 }, fixed: { still: 1.5, turn: 4, wait: 400, max: 2000 } };
 const TICK = 100;
-let auto = false, busy = false, prev = null, last = null, stillSince = 0, turning = 0, turned = true, pages = [], wake = null, outURL = null;
+let auto = false, busy = false, prev = null, last = null, stillSince = 0, calmSince = 0, timer = 0, turning = 0, turned = true, pages = [], wake = null, outURL = null;
 
 /* ---------- 保存（この端末のブラウザの中だけ） ---------- */
 let db = null;
@@ -81,19 +81,44 @@ const tx = fn => new Promise((ok, ng) => {
 /* ---------- 画像の比較 ---------- */
 const small = document.createElement('canvas'), sctx = small.getContext('2d', { willReadFrequently: true });
 function thumb() {
-  const w = 120, h = Math.round(120 * v.videoHeight / v.videoWidth);
+  const w = 240, h = Math.round(60 * v.videoHeight / v.videoWidth) * 4;
   if (small.width !== w || small.height !== h) { small.width = w; small.height = h; }
   sctx.drawImage(v, 0, 0, w, h);
-  const d = sctx.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
-  let sum = 0;
-  for (let i = 0; i < g.length; i++) sum += g[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11;
-  for (let i = 0; i < g.length; i++) g[i] -= sum / g.length;   // 明るさの変動を除く
-  return { g, w, h };
+  const d = sctx.getImageData(0, 0, w, h).data;
+  const shrink = n => {                         // n×n画素の平均をとって縮小（文字のちらつきを抑える）
+    const W = w / n, H = h / n, g = new Float32Array(W * H);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      g[(y / n | 0) * W + (x / n | 0)] += (d[i] * .3 + d[i + 1] * .59 + d[i + 2] * .11) / (n * n);
+    }
+    const m = g.reduce((a, b) => a + b, 0) / g.length;
+    return { g: g.map(x => x - m), w: W, h: H };   // 明るさの変動を除く
+  };
+  const tiny = shrink(4);
+  for (let k = 0; k < 3; k++) tiny.g = blur(tiny);   // 文字の行をぼかし、紙や手の大きな動きだけを見る
+  return { ...shrink(2), tiny };
 }
+function blur({ g, w, h }) {
+  const o = new Float32Array(g.length);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++)
+      s += g[Math.min(h - 1, Math.max(0, y + j)) * w + Math.min(w - 1, Math.max(0, x + i))];
+    o[y * w + x] = s / 9;
+  }
+  return o;
+}
+// 手ぶれ（平行移動）を打ち消したうえで、残る変化量を返す
 function diff(a, b) {
   if (!a || a.g.length !== b.g.length) return 99;
-  let s = 0; for (let i = 0; i < b.g.length; i++) s += Math.abs(a.g[i] - b.g[i]);
-  return s / b.g.length;
+  a = a.tiny; b = b.tiny;
+  const { w, h } = a, R = 4; let best = 1e9;
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+    let s = 0;
+    for (let y = R; y < h - R; y++) for (let x = R; x < w - R; x++) s += Math.abs(a.g[y * w + x] - b.g[(y + dy) * w + x + dx]);
+    best = Math.min(best, s);
+  }
+  return best / ((w - 2 * R) * (h - 2 * R));
 }
 // 少しずらしながら比べ、同じページなら1に近い値を返す
 function similarity(a, b) {
@@ -130,7 +155,7 @@ async function capture() {
   busy = true;
   try {
     let best = -1, keep = shots[0], work = shots[1];
-    for (let i = 0; i < 3; i++) {               // 3コマのうち最も鮮明なものを使う
+    for (let i = 0; i < 5; i++) {               // 5コマのうち最も鮮明なものを使う
       work.width = v.videoWidth; work.height = v.videoHeight;
       work.getContext('2d').drawImage(v, 0, 0);
       const s = sharpness(work);
@@ -156,14 +181,20 @@ function tick() {
   const now = thumb(), d = diff(prev, now), M = MODES[$('mode').value], t = performance.now();
   prev = now;
   if (!auto) return;
-  if (d > M.turn && ++turning >= 2) turned = true;
-  if (d > M.still) { stillSince = t; if (turned) say('動いています…'); return; }
+  $('res').textContent = `${v.videoWidth}×${v.videoHeight}　揺れ ${d.toFixed(1)}`;
+  if (!M) {                                     // 一定間隔モード: 揺れに関係なく時間で撮る
+    const left = (+$('mode').value.slice(1)) * 1000 - (t - timer);
+    if (left > 0) say(`あと ${Math.ceil(left / 1000)} 秒`, left < 2000 ? 'hold' : ''); else capture().then(() => timer = performance.now());
+    return;
+  }
+  if (d > M.turn) { calmSince = stillSince = t; if (++turning >= 2) turned = true; if (turned) say('動いています…'); return; }
+  if (d > M.still) stillSince = t; else if (!turned) turning = 0;
   if (!turned) return;
-  if (t - stillSince < M.wait) { say('そのまま…', 'hold'); return; }
-  if (last && similarity(last, now) > .95) { turned = false; turning = 0; say('同じページです　次のページへ', 'done'); return; }
+  if (t - stillSince < M.wait && t - calmSince < M.max) { say('そのまま…', 'hold'); return; }
+  if (last && similarity(last, now) > .985) { turned = false; turning = 0; say('同じページです　次のページへ', 'done'); return; }
   capture();
 }
-setInterval(tick, TICK);
+setInterval(() => { try { tick(); } catch (e) { say('エラー: ' + e.message); } }, TICK);
 
 async function startCamera() {
   v.srcObject?.getTracks().forEach(t => t.stop());
@@ -175,15 +206,16 @@ async function startCamera() {
 }
 function setAuto(on) {
   auto = on; $('go').textContent = on ? '一時停止' : '自動撮影を始める';
-  if (on) { turned = true; turning = 0; stillSince = performance.now(); say('ページに向けてください'); } else say('停止中');
+  if (on) { turned = true; turning = 0; last = null; timer = calmSince = stillSince = performance.now(); say('ページに向けてください'); } else say('停止中');
 }
 $('go').onclick = async () => {
   if (v.srcObject) return setAuto(!auto);
   if (!navigator.mediaDevices?.getUserMedia) return say('https:// のアドレスで開いてください');
-  try { await startCamera(); $('go').textContent = '自動撮影を始める'; say('本に向けて「自動撮影を始める」'); }
+  try { await startCamera(); setAuto(true); }
   catch (e) { say(e.name === 'NotAllowedError' ? 'カメラの使用を許可してください' : 'カメラを開けません: ' + e.message); }
 };
 $('shot').onclick = capture;
+$('mode').onchange = () => { if (auto) setAuto(true); };
 document.addEventListener('visibilitychange', async () => {   // 画面ロックなどから戻ったとき
   if (document.hidden || !v.srcObject) return;
   setAuto(false);
