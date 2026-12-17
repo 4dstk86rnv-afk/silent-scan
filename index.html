@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob:; media-src blob: mediastream:">
+<title>無音スキャン</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#111;color:#fff;font:16px/1.5 -apple-system,"Hiragino Sans",sans-serif;overscroll-behavior:none}
+button,select,a.btn{font:inherit;min-height:48px;border:0;border-radius:12px;padding:0 16px;background:#333;color:#fff;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+button:disabled{opacity:.4}
+.main,a.btn.main{background:#1f8f4e;font-weight:600}
+.danger{background:#8c2f2f}
+#cam{position:fixed;inset:0;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#view{position:relative;flex:1;min-height:0}
+video{width:100%;height:100%;object-fit:contain;display:block}
+#frame{position:absolute;inset:0;border:8px solid #777;pointer-events:none}
+#frame.hold{border-color:#e0b000}#frame.done{border-color:#2fd072}
+#msg{position:absolute;left:0;right:0;bottom:16px;text-align:center;pointer-events:none}
+#msg span{background:#000c;padding:8px 16px;border-radius:12px;font-weight:600}
+#count{position:absolute;top:16px;right:20px;background:#000c;border-radius:12px;padding:2px 14px;font-size:30px;font-weight:700}
+#res{position:absolute;top:20px;left:20px;background:#000c;border-radius:8px;padding:2px 10px;font-size:13px}
+.bar{display:flex;gap:8px;padding:10px 12px;flex-wrap:wrap}.bar>*{flex:1}
+#list{position:fixed;inset:0;background:#111;overflow:auto;padding:calc(env(safe-area-inset-top) + 8px) 12px calc(env(safe-area-inset-bottom) + 20px)}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
+#grid div{position:relative}
+#grid img{width:100%;aspect-ratio:3/4;object-fit:contain;background:#222;display:block;border-radius:6px}
+#grid button{width:100%;min-height:44px;margin-top:4px;font-size:14px;padding:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="cam">
+  <div id="view">
+    <video id="v" playsinline muted autoplay></video>
+    <div id="frame"></div><div id="res" hidden></div><div id="count">0</div>
+    <div id="msg"><span id="m">「カメラを使う」を押してください</span></div>
+  </div>
+  <div class="bar">
+    <select id="mode" aria-label="スマホの持ち方"><option value="hand">手で持つ</option><option value="fixed">スタンドに固定</option></select>
+    <button id="shot" disabled>手動で撮る</button>
+  </div>
+  <div class="bar">
+    <button id="go" class="main">カメラを使う</button>
+    <button id="open">一覧・保存</button>
+  </div>
+</section>
+<section id="list" hidden>
+  <div class="bar"><button id="back">カメラに戻る</button><button id="make" class="main">PDFを作る</button></div>
+  <div class="bar" id="out" hidden></div>
+  <p id="info"></p>
+  <div id="grid"></div>
+  <div class="bar"><button id="clear" class="danger">すべて削除</button></div>
+</section>
+<script>
+{
+const $ = id => document.getElementById(id), v = $('v');
+// 判定値: still=静止とみなす変化量, turn=ページめくりとみなす変化量, wait=静止を待つ時間(ms)
+const MODES = { hand: { still: 4, turn: 9, wait: 700 }, fixed: { still: 2, turn: 6, wait: 500 } };
+const TICK = 100;
+let auto = false, busy = false, prev = null, last = null, stillSince = 0, turning = 0, turned = true, pages = [], wake = null, outURL = null;
+
+/* ---------- 保存（この端末のブラウザの中だけ） ---------- */
+let db = null;
+const openDB = () => new Promise(ok => {
+  try {
+    const r = indexedDB.open('silent-scan', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('pages', { keyPath: 'id' });
+    r.onsuccess = () => ok(r.result); r.onerror = () => ok(null);
+  } catch { ok(null); }
+});
+const tx = fn => new Promise((ok, ng) => {
+  if (!db) return ng(new Error('no db'));
+  const t = db.transaction('pages', 'readwrite'), r = fn(t.objectStore('pages'));
+  t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => ng(t.error);
+});
+
+/* ---------- 画像の比較 ---------- */
+const small = document.createElement('canvas'), sctx = small.getContext('2d', { willReadFrequently: true });
+function thumb() {
+  const w = 120, h = Math.round(120 * v.videoHeight / v.videoWidth);
+  if (small.width !== w || small.height !== h) { small.width = w; small.height = h; }
+  sctx.drawImage(v, 0, 0, w, h);
+  const d = sctx.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+  let sum = 0;
+  for (let i = 0; i < g.length; i++) sum += g[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11;
+  for (let i = 0; i < g.length; i++) g[i] -= sum / g.length;   // 明るさの変動を除く
+  return { g, w, h };
+}
+function diff(a, b) {
+  if (!a || a.g.length !== b.g.length) return 99;
+  let s = 0; for (let i = 0; i < b.g.length; i++) s += Math.abs(a.g[i] - b.g[i]);
+  return s / b.g.length;
+}
+// 少しずらしながら比べ、同じページなら1に近い値を返す
+function similarity(a, b) {
+  if (!a || a.g.length !== b.g.length) return 0;
+  const { w, h } = a; let best = 0;
+  for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+    let ab = 0, aa = 0, bb = 0;
+    for (let y = 8; y < h - 8; y++) for (let x = 8; x < w - 8; x++) {
+      const p = a.g[y * w + x], q = b.g[(y + dy) * w + x + dx];
+      ab += p * q; aa += p * p; bb += q * q;
+    }
+    best = Math.max(best, ab / Math.sqrt(aa * bb + 1));
+  }
+  return best;
+}
+function sharpness(c) {
+  const n = 400, w = Math.min(n, c.width), h = Math.min(n, c.height);
+  const t = document.createElement('canvas'); t.width = w; t.height = h;
+  const x = t.getContext('2d', { willReadFrequently: true });
+  x.drawImage(c, (c.width - w) / 2, (c.height - h) / 2, w, h, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data; let s = 0;
+  for (let y = 1; y < h - 1; y++) for (let i = 1; i < w - 1; i++) {
+    const p = (y * w + i) * 4, l = 4 * d[p] - d[p - 4] - d[p + 4] - d[p - w * 4] - d[p + w * 4]; s += l * l;
+  }
+  return s;
+}
+
+/* ---------- 撮影（動画の1コマを保存するだけなので、音は出ない） ---------- */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const say = (t, cls = '') => { $('m').textContent = t; $('frame').className = cls; };
+const shots = [0, 1].map(() => document.createElement('canvas'));
+async function capture() {
+  if (busy || !v.videoWidth) return;
+  busy = true;
+  try {
+    let best = -1, keep = shots[0], work = shots[1];
+    for (let i = 0; i < 3; i++) {               // 3コマのうち最も鮮明なものを使う
+      work.width = v.videoWidth; work.height = v.videoHeight;
+      work.getContext('2d').drawImage(v, 0, 0);
+      const s = sharpness(work);
+      if (s > best) { best = s; [keep, work] = [work, keep]; }
+      await sleep(70);
+    }
+    const blob = await new Promise(r => keep.toBlob(r, 'image/jpeg', .85));
+    if (!blob) throw new Error('画像を作れませんでした');
+    const buf = await blob.arrayBuffer();
+    const p = { id: Date.now() + Math.random(), w: keep.width, h: keep.height, buf };
+    let saved = true;
+    try { await tx(s => s.put(p)); } catch { saved = false; }
+    pages.push({ id: p.id, w: p.w, h: p.h, blob: new Blob([buf], { type: 'image/jpeg' }) });
+    last = thumb(); turned = false; turning = 0;
+    $('count').textContent = pages.length;
+    say(saved ? `${pages.length}枚目 完了　次のページへ` : '撮影しましたが端末に保存できません。早めにPDF化してください', 'done');
+  } catch (e) { say('撮影できませんでした: ' + e.message); }
+  busy = false;
+}
+
+function tick() {
+  if (!v.videoWidth || busy || $('cam').hidden || v.paused) return;
+  const now = thumb(), d = diff(prev, now), M = MODES[$('mode').value], t = performance.now();
+  prev = now;
+  if (!auto) return;
+  if (d > M.turn && ++turning >= 2) turned = true;
+  if (d > M.still) { stillSince = t; if (turned) say('動いています…'); return; }
+  if (!turned) return;
+  if (t - stillSince < M.wait) { say('そのまま…', 'hold'); return; }
+  if (last && similarity(last, now) > .95) { turned = false; turning = 0; say('同じページです　次のページへ', 'done'); return; }
+  capture();
+}
+setInterval(tick, TICK);
+
+async function startCamera() {
+  v.srcObject?.getTracks().forEach(t => t.stop());
+  const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+  v.srcObject = s; await v.play();
+  $('res').textContent = `${v.videoWidth}×${v.videoHeight}`; $('res').hidden = false; $('shot').disabled = false;
+  prev = null;
+  try { wake = await navigator.wakeLock?.request('screen'); } catch {}
+}
+function setAuto(on) {
+  auto = on; $('go').textContent = on ? '一時停止' : '自動撮影を始める';
+  if (on) { turned = true; turning = 0; stillSince = performance.now(); say('ページに向けてください'); } else say('停止中');
+}
+$('go').onclick = async () => {
+  if (v.srcObject) return setAuto(!auto);
+  if (!navigator.mediaDevices?.getUserMedia) return say('https:// のアドレスで開いてください');
+  try { await startCamera(); $('go').textContent = '自動撮影を始める'; say('本に向けて「自動撮影を始める」'); }
+  catch (e) { say(e.name === 'NotAllowedError' ? 'カメラの使用を許可してください' : 'カメラを開けません: ' + e.message); }
+};
+$('shot').onclick = capture;
+document.addEventListener('visibilitychange', async () => {   // 画面ロックなどから戻ったとき
+  if (document.hidden || !v.srcObject) return;
+  setAuto(false);
+  try { await startCamera(); } catch { v.srcObject = null; $('go').textContent = 'カメラを使う'; }
+});
+
+/* ---------- 一覧とPDF ---------- */
+let urls = [];
+function render() {
+  urls.forEach(URL.revokeObjectURL); urls = [];
+  $('out').hidden = true; $('make').disabled = $('clear').disabled = !pages.length;
+  $('count').textContent = pages.length;
+  $('info').textContent = pages.length ? `${pages.length}枚。画像はこの端末の中だけにあります。` : 'まだ撮影していません。';
+  $('grid').replaceChildren(...pages.map((p, i) => {
+    const box = document.createElement('div'), im = new Image(), b = document.createElement('button');
+    im.loading = 'lazy'; im.src = URL.createObjectURL(p.blob); urls.push(im.src); im.alt = `${i + 1}枚目`;
+    b.textContent = `${i + 1}　削除`;
+    b.onclick = async () => { pages = pages.filter(q => q !== p); try { await tx(s => s.delete(p.id)); } catch {} render(); };
+    box.append(im, b); return box;
+  }));
+}
+$('open').onclick = () => { if (auto) setAuto(false); render(); $('list').hidden = false; $('cam').hidden = true; };
+$('back').onclick = () => { $('list').hidden = true; $('cam').hidden = false; prev = null; v.srcObject && v.play(); };
+$('clear').onclick = async () => {
+  if (!confirm(`${pages.length}枚をすべて削除します。元に戻せません。`)) return;
+  pages = []; last = null; try { await tx(s => s.clear()); } catch {} render();
+};
+function makePDF(list) {
+  const enc = new TextEncoder(), parts = [], at = []; let pos = 0;
+  const add = x => { const b = typeof x === 'string' ? enc.encode(x) : x; parts.push(b); pos += b.size ?? b.length; };
+  const obj = (n, ...x) => { at[n] = pos; add(`${n} 0 obj\n`); x.forEach(add); add('\nendobj\n'); };
+  add('%PDF-1.4\n');
+  obj(1, '<</Type/Catalog/Pages 2 0 R>>');
+  obj(2, `<</Type/Pages/Count ${list.length}/Kids[${list.map((_, i) => `${3 + i * 3} 0 R`).join(' ')}]>>`);
+  list.forEach((p, i) => {
+    const n = 3 + i * 3, W = (p.w * .24).toFixed(2), H = (p.h * .24).toFixed(2), c = `q ${W} 0 0 ${H} 0 0 cm /I Do Q`; // 300dpi
+    obj(n, `<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${W} ${H}]/Resources<</XObject<</I ${n + 1} 0 R>>>>/Contents ${n + 2} 0 R>>`);
+    obj(n + 1, `<</Type/XObject/Subtype/Image/Width ${p.w}/Height ${p.h}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length ${p.blob.size}>>\nstream\n`, p.blob, '\nendstream');
+    obj(n + 2, `<</Length ${c.length}>>\nstream\n${c}\nendstream`);
+  });
+  const x = pos;
+  add(`xref\n0 ${at.length}\n0000000000 65535 f \n` + at.slice(1).map(o => String(o).padStart(10, '0') + ' 00000 n \n').join(''));
+  add(`trailer\n<</Size ${at.length}/Root 1 0 R>>\nstartxref\n${x}\n%%EOF`);
+  return new Blob(parts, { type: 'application/pdf' });
+}
+$('make').onclick = () => {
+  const d = new Date(), z = n => String(n).padStart(2, '0');
+  const name = `scan_${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}.pdf`;
+  const file = new File([makePDF(pages)], name, { type: 'application/pdf' });
+  if (outURL) URL.revokeObjectURL(outURL);
+  outURL = URL.createObjectURL(file);
+  const a = document.createElement('a'); a.className = 'btn main'; a.id = 'dl'; a.href = outURL; a.download = name; a.textContent = `保存（${(file.size / 1e6).toFixed(1)} MB）`;
+  $('out').replaceChildren(a);
+  if (navigator.canShare?.({ files: [file] })) {
+    const s = document.createElement('button'); s.className = 'main'; s.textContent = '共有・PCへ送る';
+    s.onclick = () => navigator.share({ files: [file] }).catch(() => {});
+    $('out').prepend(s);
+  }
+  $('out').hidden = false;
+};
+
+(async () => {                                   // 前回の続きから始める
+  db = await openDB();
+  try {
+    const old = await tx(s => s.getAll());
+    pages = [...old.map(p => ({ id: p.id, w: p.w, h: p.h, blob: new Blob([p.buf], { type: 'image/jpeg' }) })), ...pages].sort((a, b) => a.id - b.id);
+    $('count').textContent = pages.length;
+  } catch {}
+})();
+}
+</script>
+</body>
+</html>
